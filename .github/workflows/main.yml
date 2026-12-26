@@ -238,6 +238,17 @@ jobs:
         with:
           name: Qa3da-keystore
           path: android/qa3da.keystore
+ --stacktrace
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Qa3da-APK
+          path: android/app/build/outputs/apk/release/app-release.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Qa3da-keystore
+          path: android/qa3da.keystore
 ses: actions/upload-artifact@v4
         with:
           name: Qa3da-keystore
