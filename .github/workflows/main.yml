@@ -36,7 +36,9 @@ jobs:
           mkdir -p $J $M/assets $M/res/xml $M/res/drawable-nodpi
           cp -r "$WEB"/. $M/assets/
           rm -rf $M/assets/.github $M/assets/screenshots $M/assets/sw.js
-          cp "$WEB"/icon-512.png $M/res/drawable-nodpi/ic_app.png
+          convert "$WEB"/icon-512.png -resize 512x512! -alpha set \
+            \( -size 512x512 xc:none -fill white -draw "roundrectangle 0,0,511,511,135,135" \) \
+            -compose DstIn -composite PNG32:$M/res/drawable-nodpi/ic_app.png
 
           cat > $P/settings.gradle <<'EOF'
           pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
@@ -233,6 +235,10 @@ jobs:
           path: android/app/build/outputs/apk/release/app-release.apk
 
       - uses: actions/upload-artifact@v4
+        with:
+          name: Qa3da-keystore
+          path: android/qa3da.keystore
+ses: actions/upload-artifact@v4
         with:
           name: Qa3da-keystore
           path: android/qa3da.keystore
