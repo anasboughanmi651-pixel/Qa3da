@@ -131,6 +131,15 @@ jobs:
           import android.os.Bundle;
           import android.util.Base64;
           import android.webkit.*;
+          import android.widget.Toast;
+          import org.json.JSONObject;
+          import java.io.BufferedReader;
+          import java.io.InputStreamReader;
+          import java.io.OutputStream;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+          import java.util.Map;
+          import java.util.concurrent.ConcurrentHashMap;
           import androidx.core.content.FileProvider;
           import androidx.webkit.WebViewAssetLoader;
           import java.io.File;
@@ -147,6 +156,13 @@ jobs:
                   "var f=d.files&&d.files[0];" +
                   "if(f){var r=new FileReader();r.onload=function(){AndroidShare.image(r.result.split(',')[1]);ok()};r.readAsDataURL(f)}" +
                   "else{AndroidShare.text(clean(d.text));ok()}})};" +
+                  "var NT='https://ntfy.sh/',wf=window.fetch.bind(window),n=0;" +
+                  "window.fetch=function(u,o){if(String(u).indexOf(NT)!==0||!o||o.method!=='POST')return wf(u,o);" +
+                  "var c=AndroidShare.post(String(u),String(o.body));" +
+                  "return c>=200&&c<300?Promise.resolve({ok:true,status:c}):Promise.reject(new Error('ntfy '+c))};" +
+                  "window.__es={};" +
+                  "window.EventSource=function(u){var id=++n;window.__es[id]=this;AndroidShare.listen(id,String(u));" +
+                  "this.close=function(){delete window.__es[id];AndroidShare.stop(id)}};" +
                   "})()";
 
               @Override
@@ -196,6 +212,71 @@ jobs:
               }
 
               private class Share {
+                            private final Map<Integer, Boolean> open = new ConcurrentHashMap<>();
+
+                            private HttpURLConnection connect(String url) throws Exception {
+                                if (!url.startsWith("https://ntfy.sh/")) throw new SecurityException("url");
+                                HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+                                c.setRequestProperty("User-Agent", "Qa3da-Android/2.0");
+                                c.setConnectTimeout(10000);
+                                return c;
+                            }
+
+                            @JavascriptInterface
+                            public int post(String url, String body) {
+                                int code = 0;
+                                try {
+                                    HttpURLConnection c = connect(url);
+                                    c.setReadTimeout(10000);
+                                    c.setRequestMethod("POST");
+                                    c.setDoOutput(true);
+                                    try (OutputStream o = c.getOutputStream()) {
+                                        o.write(body.getBytes("UTF-8"));
+                                    }
+                                    code = c.getResponseCode();
+                                    c.disconnect();
+                                } catch (Exception ignored) {}
+                                if (code < 200 || code >= 300) {
+                                    final String msg = "ntfy.sh: " + code;
+                                    runOnUiThread(() -> Toast.makeText(MainActivity.this, msg, Toast.LENGTH_LONG).show());
+                                }
+                                return code;
+                            }
+
+                            @JavascriptInterface
+                            public void listen(final int id, final String url) {
+                                open.put(id, true);
+                                new Thread(() -> {
+                                    String last = null;
+                                    while (open.containsKey(id) && !isDestroyed()) {
+                                        try {
+                                            HttpURLConnection c = connect(last == null ? url : url.replace("since=all", "since=" + last));
+                                            c.setReadTimeout(70000);
+                                            try (BufferedReader r = new BufferedReader(new InputStreamReader(c.getInputStream(), "UTF-8"))) {
+                                                String line;
+                                                while (open.containsKey(id) && (line = r.readLine()) != null) {
+                                                    if (!line.startsWith("data:")) continue;
+                                                    String data = line.substring(5).trim();
+                                                    JSONObject m = new JSONObject(data);
+                                                    if (!"message".equals(m.optString("event"))) continue;
+                                                    last = m.optString("id", last);
+                                                    String js = "(function(){var e=window.__es&&window.__es[" + id + "];" +
+                                                        "if(e&&e.onmessage)e.onmessage({data:" + JSONObject.quote(data) + "})})()";
+                                                    runOnUiThread(() -> web.evaluateJavascript(js, null));
+                                                }
+                                            } finally {
+                                                c.disconnect();
+                                            }
+                                        } catch (Exception ignored) {}
+                                        try { Thread.sleep(3000); } catch (InterruptedException e) { return; }
+                                    }
+                                }).start();
+                            }
+
+                            @JavascriptInterface
+                            public void stop(int id) {
+                                open.remove(id);
+                            }
                   @JavascriptInterface
                   public void text(String t) {
                       Intent i = new Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, t);
@@ -228,6 +309,21 @@ jobs:
           else
             keytool -genkeypair -keystore android/qa3da.keystore -alias qa3da -keyalg RSA -keysize 2048 \
               -validity 10000 -storepass qa3da123 -keypass qa3da123 -dname "CN=Al Hadyaoui"
+          fi
+
+      - name: Build APK
+        run: gradle -p android assembleRelease --no-daemon --stacktrace
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Qa3da-APK
+          path: android/app/build/outputs/apk/release/app-release.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Qa3da-keystore
+          path: android/qa3da.keystore
+pass qa3da123 -keypass qa3da123 -dname "CN=Al Hadyaoui"
           fi
 
       - name: Build APK
