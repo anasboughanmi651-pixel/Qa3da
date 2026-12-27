@@ -1,0 +1,325 @@
+name: Build Qa3da APK
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Unzip the app
+        run: |
+          test -f Qa3da.zip || { echo "::error::Qa3da.zip must be in the repository root"; exit 1; }
+          unzip -q -o Qa3da.zip -d src
+          INDEX=$(find src -name index.html -not -path '*/__MACOSX/*' | awk '{print length, $0}' | sort -n | head -1 | cut -d' ' -f2-)
+          test -n "$INDEX" || { echo "::error::index.html not found inside the zip"; exit 1; }
+          echo "WEB=$(dirname "$INDEX")" >> "$GITHUB_ENV"
+
+      - name: Generate the Android project
+        run: |
+          P=android
+          M=$P/app/src/main
+          J=$M/java/tn/hadyaoui/qa3da
+          mkdir -p $J $M/assets $M/res/xml $M/res/drawable-nodpi
+          cp -r "$WEB"/. $M/assets/
+          rm -rf $M/assets/.github $M/assets/screenshots $M/assets/sw.js
+          if ! command -v convert >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq imagemagick
+          fi
+          convert "$WEB"/icon-512.png -resize 512x512! -alpha set \
+            \( -size 512x512 xc:none -fill white -draw "roundrectangle 0,0,511,511,135,135" \) \
+            -compose DstIn -composite PNG32:$M/res/drawable-nodpi/ic_app.png
+
+          cat > $P/settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "Qa3da"
+          include ':app'
+          EOF
+
+          cat > $P/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.7.3' apply false }
+          EOF
+
+          cat > $P/gradle.properties <<'EOF'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx2g -Dfile.encoding=UTF-8
+          EOF
+
+          cat > $P/app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' }
+          android {
+              namespace 'tn.hadyaoui.qa3da'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'tn.hadyaoui.qa3da'
+                  minSdk 24
+                  targetSdk 34
+                  versionCode Integer.parseInt(System.getenv('GITHUB_RUN_NUMBER') ?: '1')
+                  versionName '2.0'
+              }
+              signingConfigs {
+                  fixed {
+                      storeFile file('../qa3da.keystore')
+                      storePassword 'qa3da123'
+                      keyAlias 'qa3da'
+                      keyPassword 'qa3da123'
+                  }
+              }
+              buildTypes { release { signingConfig signingConfigs.fixed; minifyEnabled false } }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+              lint { checkReleaseBuilds false }
+          }
+          dependencies {
+              implementation 'androidx.webkit:webkit:1.12.1'
+              implementation 'androidx.core:core:1.13.1'
+          }
+          EOF
+
+          cat > $M/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <uses-permission android:name="android.permission.VIBRATE"/>
+            <application android:label="Qa3da" android:icon="@drawable/ic_app"
+                android:theme="@android:style/Theme.Material.NoActionBar">
+              <activity android:name=".MainActivity" android:exported="true"
+                  android:screenOrientation="portrait"
+                  android:configChanges="orientation|screenSize|keyboardHidden|uiMode"
+                  android:windowSoftInputMode="adjustResize">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+              <provider android:name="androidx.core.content.FileProvider"
+                  android:authorities="tn.hadyaoui.qa3da.files"
+                  android:exported="false" android:grantUriPermissions="true">
+                <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/paths"/>
+              </provider>
+            </application>
+          </manifest>
+          EOF
+
+          cat > $M/res/xml/paths.xml <<'EOF'
+          <paths><cache-path name="share" path="."/></paths>
+          EOF
+
+          cat > $J/MainActivity.java <<'EOF'
+          package tn.hadyaoui.qa3da;
+
+          import android.app.Activity;
+          import android.content.ClipData;
+          import android.content.Intent;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.util.Base64;
+          import android.webkit.*;
+          import android.widget.Toast;
+          import org.json.JSONObject;
+          import java.io.BufferedReader;
+          import java.io.InputStreamReader;
+          import java.io.OutputStream;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+          import java.util.Map;
+          import java.util.concurrent.ConcurrentHashMap;
+          import androidx.core.content.FileProvider;
+          import androidx.webkit.WebViewAssetLoader;
+          import java.io.File;
+          import java.io.FileOutputStream;
+
+          public class MainActivity extends Activity {
+              private WebView web;
+
+              private static final String SHIM =
+                  "(function(){" +
+                  "var clean=function(t){return String(t||'').replace(/https:\\/\\/appassets\\S*/g,'').trim()};" +
+                  "navigator.canShare=function(){return true};" +
+                  "navigator.share=function(d){return new Promise(function(ok){" +
+                  "var f=d.files&&d.files[0];" +
+                  "if(f){var r=new FileReader();r.onload=function(){AndroidShare.image(r.result.split(',')[1]);ok()};r.readAsDataURL(f)}" +
+                  "else{AndroidShare.text(clean(d.text));ok()}})};" +
+                  "var NT='https://ntfy.sh/',wf=window.fetch.bind(window),n=0;" +
+                  "window.fetch=function(u,o){if(String(u).indexOf(NT)!==0||!o||o.method!=='POST')return wf(u,o);" +
+                  "var c=AndroidShare.post(String(u),String(o.body));" +
+                  "return c>=200&&c<300?Promise.resolve({ok:true,status:c}):Promise.reject(new Error('ntfy '+c))};" +
+                  "window.__es={};" +
+                  "window.EventSource=function(u){var id=++n;window.__es[id]=this;AndroidShare.listen(id,String(u));" +
+                  "this.close=function(){delete window.__es[id];AndroidShare.stop(id)}};" +
+                  "})()";
+
+              @Override
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  web = new WebView(this);
+                  web.setBackgroundColor(0xFF0A0303);
+                  setContentView(web);
+
+                  WebSettings s = web.getSettings();
+                  s.setJavaScriptEnabled(true);
+                  s.setDomStorageEnabled(true);
+
+                  final WebViewAssetLoader loader = new WebViewAssetLoader.Builder()
+                      .addPathHandler("/assets/", new WebViewAssetLoader.AssetsPathHandler(this))
+                      .build();
+
+                  web.addJavascriptInterface(new Share(), "AndroidShare");
+                  web.setWebChromeClient(new WebChromeClient());
+                  web.setWebViewClient(new WebViewClient() {
+                      @Override
+                      public WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest r) {
+                          return loader.shouldInterceptRequest(r.getUrl());
+                      }
+                      @Override
+                      public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) {
+                          Uri u = r.getUrl();
+                          if ("appassets.androidplatform.net".equals(u.getHost())) return false;
+                          try { startActivity(new Intent(Intent.ACTION_VIEW, u)); } catch (Exception ignored) {}
+                          return true;
+                      }
+                      @Override
+                      public void onPageFinished(WebView v, String url) {
+                          v.evaluateJavascript(SHIM, null);
+                      }
+                  });
+
+                  web.loadUrl("https://appassets.androidplatform.net/assets/index.html");
+              }
+
+              @Override
+              public void onBackPressed() {
+                  web.evaluateJavascript(
+                      "(function(){var b=document.querySelector('#xq,#bk');if(b){b.click();return true}" +
+                      "if(location.pathname.indexOf('privacy')>-1){history.back();return true}return false})()",
+                      handled -> { if (!"true".equals(handled)) finish(); });
+              }
+
+              private class Share {
+                            private final Map<Integer, Boolean> open = new ConcurrentHashMap<>();
+
+                            private HttpURLConnection connect(String url) throws Exception {
+                                if (!url.startsWith("https://ntfy.sh/")) throw new SecurityException("url");
+                                HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+                                c.setRequestProperty("User-Agent", "Qa3da-Android/2.0");
+                                c.setConnectTimeout(10000);
+                                return c;
+                            }
+
+                            @JavascriptInterface
+                            public int post(String url, String body) {
+                                int code = 0;
+                                try {
+                                    HttpURLConnection c = connect(url);
+                                    c.setReadTimeout(10000);
+                                    c.setRequestMethod("POST");
+                                    c.setDoOutput(true);
+                                    try (OutputStream o = c.getOutputStream()) {
+                                        o.write(body.getBytes("UTF-8"));
+                                    }
+                                    code = c.getResponseCode();
+                                    c.disconnect();
+                                } catch (Exception ignored) {}
+                                if (code < 200 || code >= 300) {
+                                    final String msg = "ntfy.sh: " + code;
+                                    runOnUiThread(() -> Toast.makeText(MainActivity.this, msg, Toast.LENGTH_LONG).show());
+                                }
+                                return code;
+                            }
+
+                            @JavascriptInterface
+                            public void listen(final int id, final String url) {
+                                open.put(id, true);
+                                new Thread(() -> {
+                                    String last = null;
+                                    while (open.containsKey(id) && !isDestroyed()) {
+                                        try {
+                                            HttpURLConnection c = connect(last == null ? url : url.replace("since=all", "since=" + last));
+                                            c.setReadTimeout(70000);
+                                            try (BufferedReader r = new BufferedReader(new InputStreamReader(c.getInputStream(), "UTF-8"))) {
+                                                String line;
+                                                while (open.containsKey(id) && (line = r.readLine()) != null) {
+                                                    if (!line.startsWith("data:")) continue;
+                                                    String data = line.substring(5).trim();
+                                                    JSONObject m = new JSONObject(data);
+                                                    if (!"message".equals(m.optString("event"))) continue;
+                                                    last = m.optString("id", last);
+                                                    String js = "(function(){var e=window.__es&&window.__es[" + id + "];" +
+                                                        "if(e&&e.onmessage)e.onmessage({data:" + JSONObject.quote(data) + "})})()";
+                                                    runOnUiThread(() -> web.evaluateJavascript(js, null));
+                                                }
+                                            } finally {
+                                                c.disconnect();
+                                            }
+                                        } catch (Exception ignored) {}
+                                        try { Thread.sleep(3000); } catch (InterruptedException e) { return; }
+                                    }
+                                }).start();
+                            }
+
+                            @JavascriptInterface
+                            public void stop(int id) {
+                                open.remove(id);
+                            }
+                  @JavascriptInterface
+                  public void text(String t) {
+                      Intent i = new Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, t);
+                      startActivity(Intent.createChooser(i, "Qa3da"));
+                  }
+
+                  @JavascriptInterface
+                  public void image(String b64) {
+                      try {
+                          File f = new File(getCacheDir(), "natija.png");
+                          try (FileOutputStream o = new FileOutputStream(f)) {
+                              o.write(Base64.decode(b64, Base64.DEFAULT));
+                          }
+                          Uri u = FileProvider.getUriForFile(MainActivity.this, "tn.hadyaoui.qa3da.files", f);
+                          Intent i = new Intent(Intent.ACTION_SEND).setType("image/png")
+                              .putExtra(Intent.EXTRA_STREAM, u)
+                              .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                          i.setClipData(ClipData.newRawUri("natija", u));
+                          startActivity(Intent.createChooser(i, "Qa3da"));
+                      } catch (Exception ignored) {}
+                  }
+              }
+          }
+          EOF
+
+      - name: Signing key
+        run: |
+          if [ -f qa3da.keystore ]; then
+            cp qa3da.keystore android/qa3da.keystore
+          else
+            keytool -genkeypair -keystore android/qa3da.keystore -alias qa3da -keyalg RSA -keysize 2048 \
+              -validity 10000 -storepass qa3da123 -keypass qa3da123 -dname "CN=Al Hadyaoui"
+          fi
+
+      - name: Build APK
+        run: gradle -p android assembleRelease --no-daemon --stacktrace
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Qa3da-APK
+          path: android/app/build/outputs/apk/release/app-release.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Qa3da-keystore
+          path: android/qa3da.keystore
